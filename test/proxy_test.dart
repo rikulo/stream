@@ -1,9 +1,211 @@
 //Copyright (C) 2026 Potix Corporation. All Rights Reserved.
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 import 'package:test/test.dart';
+import 'package:stream/stream.dart';
 import 'package:stream/proxy.dart';
 
 void main() {
+  group('proxyRequest', () {
+    late HttpServer upstream;
+    late StreamServer proxy;
+    late int port;
+    late void Function(HttpRequest request) onUpstream;
+    final client = HttpClient();
+
+    setUp(() async {
+      upstream = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      upstream.listen((request) => onUpstream(request));
+      final target = 'http://127.0.0.1:${upstream.port}/file';
+
+      proxy = StreamServer(homeDir: Directory.systemTemp.path)
+        ..map('/plain', (HttpConnect c) => proxyRequest(c, target))
+        ..map('/filtered', (HttpConnect c) => proxyRequest(c, target,
+            forwardHeader: (name) => name == 'range'))
+        ..map('/retry', (HttpConnect c) => proxyRequest(c, target,
+            shallRetry: (ex, st) => true))
+        ..map('/checked', (HttpConnect c) async {
+          try {
+            await proxyRequest(c, target, onUpstreamResponse: (code, _) {
+              if (code != 200) throw _Rejected(code);
+            });
+          } on _Rejected catch (ex) {
+            c.response
+              ..statusCode = 404
+              ..write('{"code":${ex.code}}');
+          }
+        })
+        ..map('/idle', (HttpConnect c) async {
+          try {
+            await proxyRequest(c, target,
+                idleTimeout: const Duration(milliseconds: 200));
+          } on TimeoutException {
+            c.response.statusCode = 504;
+          }
+        });
+      port = (await proxy.start(
+          address: InternetAddress.loopbackIPv4, port: 0)).port;
+    });
+
+    tearDown(() async {
+      await proxy.stop();
+      await upstream.close(force: true);
+    });
+
+    tearDownAll(() => client.close(force: true));
+
+    //with Content-Length (see the chunked test for one without)
+    void respond(HttpResponse response, String body, [int status = 200]) {
+      response
+        ..statusCode = status
+        ..contentLength = body.length
+        ..write(body)
+        ..close();
+    }
+
+    Future<HttpClientResponse> get(String path,
+        [Map<String, String> headers = const {}]) async {
+      final request = await client.get('127.0.0.1', port, path);
+      headers.forEach(request.headers.set);
+      return request.close();
+    }
+
+    const credentials = {
+      'authorization': 'Bearer secret',
+      'cookie': 'sid=secret',
+      'range': 'bytes=0-1',
+    };
+
+    void recordHeaders(Map<String, String?> seen) {
+      onUpstream = (request) {
+        for (final name in credentials.keys)
+          seen[name] = request.headers.value(name);
+        respond(request.response, 'ok');
+      };
+    }
+
+    test('forwards all request headers by default', () async {
+      final seen = <String, String?>{};
+      recordHeaders(seen);
+
+      final resp = await get('/plain', credentials);
+      expect(await utf8.decodeStream(resp), 'ok');
+      expect(seen, credentials);
+    });
+
+    test('forwardHeader drops the headers it rejects', () async {
+      final seen = <String, String?>{};
+      recordHeaders(seen);
+
+      final resp = await get('/filtered', credentials);
+      expect(await utf8.decodeStream(resp), 'ok');
+      expect(seen, {'authorization': null, 'cookie': null,
+          'range': 'bytes=0-1'});
+    });
+
+    test('never forwards hop-by-hop request headers', () async {
+      final seen = <String, String?>{};
+      onUpstream = (request) {
+        for (final name in const ['te', 'trailer', 'x-end'])
+          seen[name] = request.headers.value(name);
+        respond(request.response, 'ok');
+      };
+
+      final resp = await get('/plain',
+          {'te': 'trailers', 'trailer': 'x-sum', 'x-end': '1'});
+      expect(await utf8.decodeStream(resp), 'ok');
+      expect(seen, {'te': null, 'trailer': null, 'x-end': '1'});
+    });
+
+    test('a chunked upstream response is re-framed', () async {
+      onUpstream = (request) {
+        request.response
+          ..write('ok') //no Content-Length => chunked
+          ..close();
+      };
+
+      final resp = await get('/plain');
+      expect(await utf8.decodeStream(resp), 'ok');
+    });
+
+    test('a gzipped upstream response is sent decoded', () async {
+      final text = 'hello ' * 100,
+        zipped = gzip.encode(utf8.encode(text));
+      expect(zipped.length, lessThan(text.length)); //else the old bug hides
+      onUpstream = (request) {
+        request.response
+          ..headers.set('content-encoding', 'gzip')
+          ..contentLength = zipped.length
+          ..add(zipped)
+          ..close();
+      };
+
+      final resp = await get('/plain');
+      expect(resp.headers.value('content-encoding'), isNull);
+      expect(resp.headers.value('warning'), contains('GZIP decoded'));
+      expect(await utf8.decodeStream(resp), text);
+    });
+
+    test('shallRetry: a retry is sent', () async {
+      var attempts = 0;
+      onUpstream = (request) async {
+        if (++attempts == 1) { //drop the first connection
+          final socket = await request.response.detachSocket(writeHeaders: false);
+          socket.destroy();
+        } else {
+          respond(request.response, 'ok');
+        }
+      };
+
+      final resp = await get('/retry');
+      expect(await utf8.decodeStream(resp), 'ok');
+      expect(attempts, 2);
+    });
+
+    test('onUpstreamResponse can replace the upstream response', () async {
+      onUpstream = (request) {
+        request.response.headers.set('x-upstream', 'leaked');
+        respond(request.response, '<Error>NoSuchKey</Error>', 404);
+      };
+
+      final resp = await get('/checked');
+      expect(resp.statusCode, 404);
+      expect(resp.headers.value('x-upstream'), isNull);
+      expect(await utf8.decodeStream(resp), '{"code":404}');
+    });
+
+    test('onUpstreamResponse lets a success through', () async {
+      onUpstream = (request) => respond(request.response, 'ok');
+
+      final resp = await get('/checked');
+      expect(resp.statusCode, 200);
+      expect(await utf8.decodeStream(resp), 'ok');
+    });
+
+    test('idleTimeout: the upstream never responds', () async {
+      onUpstream = (_) {}; //never respond
+
+      final resp = await get('/idle');
+      expect(resp.statusCode, 504);
+      await resp.drain<void>();
+    });
+
+    test('idleTimeout: the upstream stalls within the body', () async {
+      onUpstream = (request) async {
+        request.response
+          ..contentLength = 10
+          ..write('abc');
+        await request.response.flush(); //then stall
+      };
+
+      //The client never gets a complete response: the connection is closed
+      //before or after the headers, depending on how much was flushed
+      Future<String> fetch() async => utf8.decodeStream(await get('/idle'));
+      await expectLater(fetch(), throwsA(isA<HttpException>()));
+    });
+  });
+
   group('copyToSink', () {
     test('copies all events from stream to sink', () async {
       final src = Stream.fromIterable([1, 2, 3]);
@@ -111,6 +313,11 @@ void main() {
       await ctrl.close();
     });
   });
+}
+
+class _Rejected implements Exception {
+  final int code;
+  _Rejected(this.code);
 }
 
 class _RecordingSink<T> implements EventSink<T> {

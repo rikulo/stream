@@ -1,15 +1,15 @@
 # CHANGES
 
-### 5.2.0 (not released yet)
+### 5.2.0
 
-- `proxyRequest` gains three optional arguments:
-  - `forwardHeader(String name)` decides which request headers reach the upstream. Without it, all are forwarded as before, including credentials such as `authorization` and `cookie`.
-  - `onUpstreamResponse(int statusCode, Map<String, String> headers)` is called as soon as the upstream responds, before anything is copied. It can throw to send its own response instead, e.g., a JSON error in place of the upstream's.
-  - `idleTimeout` limits how long the upstream may stay silent, both before it responds and between two chunks of its body.
-- Bug fix: `proxyRequest` sent a chunked upstream response with its chunk framing in the body, and failed on a gzipped one ("Content size exceeds specified contentLength"). It copied `transfer-encoding`, `content-length` and `content-encoding`, then removed them with `removeAll`, which leaves `dart:io` framing the body by them. It now skips them when copying.
-- Bug fix: a retry of `proxyRequest` (when `shallRetry` returns true) hung forever. It awaited closing the request body before sending it, but the body is read only when sent.
-- `proxyRequest` no longer forwards hop-by-hop headers (RFC 9110 §7.6.1), such as `connection`, `te` and `upgrade`, in either direction.
-- `build()` in `package:stream/rspc.dart` is deprecated. It implemented the obsolete Dart Editor `build.dart` convention; use `main()` (or `dart run stream:rspc`) or `compileFile()` instead.
+- `proxyRequest` gains optional arguments:
+  - `forwardHeader` filters the request headers sent to the upstream (all by default).
+  - `onUpstreamResponse` is called when the upstream responds; throw to send your own response instead.
+  - `idleTimeout` limits how long the upstream may stay silent, before responding or within the body.
+- `proxyRequest` no longer forwards hop-by-hop headers (RFC 9110 §7.6.1), in either direction.
+- Bug fix: `proxyRequest` corrupted a chunked upstream response and failed on a gzipped one.
+- Bug fix: `proxyRequest` hung on a retry.
+- `build()` in `package:stream/rspc.dart` is deprecated; use `main()` (or `dart run stream:rspc`) or `compileFile()` instead.
 - README: the manual `rspc` instructions are updated for current Dart.
 
 ### 5.1.0

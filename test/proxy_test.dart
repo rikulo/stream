@@ -12,34 +12,48 @@ void main() {
     late StreamServer proxy;
     late int port;
     late void Function(HttpRequest request) onUpstream;
+    late Completer<Object> serverError; //what reaches [StreamServer.onError]
     final client = HttpClient();
+
+    //Proxies [target], or sends a 404 if [check] throws [_Rejected]
+    Future checked(HttpConnect c, String target,
+        FutureOr<void> check(int code, Map<String, String> headers)) async {
+      try {
+        await proxyRequest(c, target, onUpstreamResponse: check);
+      } on _Rejected catch (ex) {
+        c.response
+          ..statusCode = 404
+          ..write('{"code":${ex.code}}');
+      }
+    }
 
     setUp(() async {
       upstream = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       upstream.listen((request) => onUpstream(request));
       final target = 'http://127.0.0.1:${upstream.port}/file';
 
+      serverError = Completer();
       proxy = StreamServer(homeDir: Directory.systemTemp.path)
+        ..onError((connect, error, st) {
+          if (!serverError.isCompleted) serverError.complete(error);
+        })
         ..map('/plain', (HttpConnect c) => proxyRequest(c, target))
         ..map('/filtered', (HttpConnect c) => proxyRequest(c, target,
             forwardHeader: (name) => name == 'range'))
         ..map('/retry', (HttpConnect c) => proxyRequest(c, target,
             shallRetry: (ex, st) => true))
-        ..map('/checked', (HttpConnect c) async {
-          try {
-            await proxyRequest(c, target, onUpstreamResponse: (code, _) {
-              if (code != 200) throw _Rejected(code);
-            });
-          } on _Rejected catch (ex) {
-            c.response
-              ..statusCode = 404
-              ..write('{"code":${ex.code}}');
-          }
-        })
+        ..map('/checked', (HttpConnect c) => checked(c, target, (code, _) {
+          if (code != 200) throw _Rejected(code);
+        }))
+        ..map('/checked-async', (HttpConnect c) => checked(c, target,
+            (code, _) async {
+          await Future<void>.delayed(Duration.zero);
+          if (code != 200) throw _Rejected(code);
+        }))
         ..map('/idle', (HttpConnect c) async {
           try {
             await proxyRequest(c, target,
-                idleTimeout: const Duration(milliseconds: 200));
+                idleTimeout: const Duration(seconds: 1));
           } on TimeoutException {
             c.response.statusCode = 504;
           }
@@ -107,15 +121,34 @@ void main() {
     test('never forwards hop-by-hop request headers', () async {
       final seen = <String, String?>{};
       onUpstream = (request) {
-        for (final name in const ['te', 'trailer', 'x-end'])
+        for (final name in const ['te', 'trailer', 'proxy-connection',
+            'x-hop', 'x-end'])
           seen[name] = request.headers.value(name);
         respond(request.response, 'ok');
       };
 
-      final resp = await get('/plain',
-          {'te': 'trailers', 'trailer': 'x-sum', 'x-end': '1'});
+      final resp = await get('/plain', {'te': 'trailers',
+          'trailer': 'x-sum', 'proxy-connection': 'keep-alive',
+          'connection': 'X-Hop', 'x-hop': '1', 'x-end': '1'});
       expect(await utf8.decodeStream(resp), 'ok');
-      expect(seen, {'te': null, 'trailer': null, 'x-end': '1'});
+      expect(seen, {'te': null, 'trailer': null, 'proxy-connection': null,
+          'x-hop': null, 'x-end': '1'});
+    });
+
+    test('never copies hop-by-hop response headers', () async {
+      onUpstream = (request) {
+        request.response.headers
+          ..set('keep-alive', 'timeout=5')
+          ..set('connection', 'x-hop')
+          ..set('x-hop', '1')
+          ..set('x-end', '1');
+        respond(request.response, 'ok');
+      };
+
+      final resp = await get('/plain');
+      expect(await utf8.decodeStream(resp), 'ok');
+      expect([for (final name in const ['keep-alive', 'x-hop', 'x-end'])
+          resp.headers.value(name)], [null, null, '1']);
     });
 
     test('a chunked upstream response is re-framed', () async {
@@ -163,25 +196,27 @@ void main() {
       expect(attempts, 2);
     });
 
-    test('onUpstreamResponse can replace the upstream response', () async {
-      onUpstream = (request) {
-        request.response.headers.set('x-upstream', 'leaked');
-        respond(request.response, '<Error>NoSuchKey</Error>', 404);
-      };
+    for (final path in const ['/checked', '/checked-async']) {
+      test('onUpstreamResponse can replace the upstream response: $path', () async {
+        onUpstream = (request) {
+          request.response.headers.set('x-upstream', 'leaked');
+          respond(request.response, '<Error>NoSuchKey</Error>', 404);
+        };
 
-      final resp = await get('/checked');
-      expect(resp.statusCode, 404);
-      expect(resp.headers.value('x-upstream'), isNull);
-      expect(await utf8.decodeStream(resp), '{"code":404}');
-    });
+        final resp = await get(path);
+        expect(resp.statusCode, 404);
+        expect(resp.headers.value('x-upstream'), isNull);
+        expect(await utf8.decodeStream(resp), '{"code":404}');
+      });
 
-    test('onUpstreamResponse lets a success through', () async {
-      onUpstream = (request) => respond(request.response, 'ok');
+      test('onUpstreamResponse lets a success through: $path', () async {
+        onUpstream = (request) => respond(request.response, 'ok');
 
-      final resp = await get('/checked');
-      expect(resp.statusCode, 200);
-      expect(await utf8.decodeStream(resp), 'ok');
-    });
+        final resp = await get(path);
+        expect(resp.statusCode, 200);
+        expect(await utf8.decodeStream(resp), 'ok');
+      });
+    }
 
     test('idleTimeout: the upstream never responds', () async {
       onUpstream = (_) {}; //never respond
@@ -193,16 +228,15 @@ void main() {
 
     test('idleTimeout: the upstream stalls within the body', () async {
       onUpstream = (request) async {
-        request.response
-          ..contentLength = 10
-          ..write('abc');
+        request.response.add(List.filled(100000, 0x61)); //chunked
         await request.response.flush(); //then stall
       };
 
-      //The client never gets a complete response: the connection is closed
-      //before or after the headers, depending on how much was flushed
-      Future<String> fetch() async => utf8.decodeStream(await get('/idle'));
-      await expectLater(fetch(), throwsA(isA<HttpException>()));
+      final resp = await get('/idle');
+      expect(resp.statusCode, 200);
+      await expectLater(resp.drain<void>(), throwsA(isA<HttpException>()));
+      expect(await serverError.future.timeout(const Duration(seconds: 5)),
+          isA<HttpException>());
     });
   });
 

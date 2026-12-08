@@ -33,10 +33,11 @@ final _logger = Logger('stream.proxy');
 /// upstream only if it returns true for the header's [name] (in lower case).
 /// If omitted, all request headers are forwarded, including credentials
 /// such as `authorization` and `cookie`.
-/// Hop-by-hop headers, such as `connection` and `transfer-encoding`, are
-/// never forwarded, in either direction (RFC 9110 §7.6.1).
-/// * [onUpstreamResponse] if specified, it'll be called as soon as the
-/// upstream responds, before anything is copied to [connect]'s response.
+/// Hop-by-hop headers, such as `connection` and `transfer-encoding`, and
+/// those that `connection` names, are never forwarded, in either direction
+/// (RFC 9110 §7.6.1).
+/// * [onUpstreamResponse] if specified, it'll be called, and awaited, as soon
+/// as the upstream responds, before anything is copied to [connect]'s response.
 /// It can throw to send its own response instead (e.g., an error): then
 /// nothing of the upstream's response is copied, and [proxyRequest] rethrows
 /// it after closing the upstream connection.
@@ -48,14 +49,19 @@ final _logger = Logger('stream.proxy');
 /// * [idleTimeout] if specified, the longest the upstream may stay silent:
 /// before it responds, and between two chunks of its body.
 /// Before it responds, a [TimeoutException] is thrown (or passed to
-/// [shallRetry]). Within the body, the copying stops, so the client gets
-/// a truncated response.
+/// [shallRetry]); for a request with a body, sending the body to the
+/// upstream counts too.
+/// Within the body, the connection to the client is aborted, so the client
+/// gets an error, never a short response. [proxyRequest] still completes
+/// normally, while an [HttpException] reaches [StreamServer.onError]
+/// (if the upstream drops the connection instead, package:http's
+/// `ClientException` does).
 /// * [log] If specified, it'll be called if there is an ignorable error,
 /// e.g., header's value containing invalid characters
 Future proxyRequest(HttpConnect connect, Object url, {String? proxyName,
       FutureOr<bool> shallRetry(Object ex, StackTrace st)?,
       bool forwardHeader(String name)?,
-      void onUpstreamResponse(int statusCode, Map<String, String> headers)?,
+      FutureOr<void> onUpstreamResponse(int statusCode, Map<String, String> headers)?,
       void onResponseHeaders(int statusCode, HttpHeaders headers)?,
       Duration? idleTimeout,
       void log(String errmsg)?}) async {
@@ -73,7 +79,8 @@ Future proxyRequest(HttpConnect connect, Object url, {String? proxyName,
 
   final client = http.Client(),
     serverRequest = connect.request,
-    serverResponse = connect.response;
+    serverResponse = connect.response,
+    noForward = _hopByHop(serverRequest.headers[HttpHeaders.connectionHeader]);
   try {
     http.StreamedResponse clientResponse;
 
@@ -82,7 +89,7 @@ Future proxyRequest(HttpConnect connect, Object url, {String? proxyName,
         final clientRequest = http.StreamedRequest(serverRequest.method, uri);
         clientRequest.followRedirects = false;
         serverRequest.headers.forEach((name, values) {
-          if (_hopByHopHeaders.contains(name)
+          if (noForward.contains(name)
           || (forwardHeader != null && !forwardHeader(name))) return;
 
           for (final value in values)
@@ -127,20 +134,22 @@ Future proxyRequest(HttpConnect connect, Object url, {String? proxyName,
       }
     }
 
-    onUpstreamResponse?.call(clientResponse.statusCode, clientResponse.headers);
+    await onUpstreamResponse?.call(clientResponse.statusCode, clientResponse.headers);
 
     final code = serverResponse.statusCode = clientResponse.statusCode;
 
     // If the original response was gzipped, it will be decoded by [client]
     // and we'll have no way of knowing its actual content-length.
-    final gzipped = clientResponse.headers['content-encoding'] == 'gzip';
+    final gzipped = clientResponse.headers['content-encoding'] == 'gzip',
+      connection = clientResponse.headers[HttpHeaders.connectionHeader],
+      noCopy = _hopByHop(connection == null ? null: [connection]);
 
     // Skip, rather than add then removeAll: removeAll drops only the entry,
     // while dart:io still frames the body by the chunked flag and length
     // that adding them set.
     clientResponse.headers.forEach((name, value) {
       final lname = name.toLowerCase();
-      if (_hopByHopHeaders.contains(lname)
+      if (noCopy.contains(lname)
       || (gzipped && (lname == HttpHeaders.contentEncodingHeader
           || lname == HttpHeaders.contentLengthHeader)))
         return; //skip
@@ -194,18 +203,33 @@ Future proxyRequest(HttpConnect connect, Object url, {String? proxyName,
     onResponseHeaders?.call(code, serverResponse.headers);
 
     final body = clientResponse.stream;
-    await copyToSink(idleTimeout == null ? body: body.timeout(idleTimeout),
+    await copyToSink(idleTimeout == null ? body: body.timeout(idleTimeout,
+          onTimeout: (sink) => sink.addError(HttpException(
+              'No data from the upstream for $idleTimeout', uri: uri))),
         serverResponse, closeSink: true);
-      //a timeout is an error event: [copyToSink] stops and cancels [body]
+      //an error event: [copyToSink] aborts [serverResponse] and cancels [body]
   } finally {
     client.close();
   }
 }
 
 /// Headers meaningful only for a single connection, so a proxy must not
-/// forward them (RFC 9110 §7.6.1).
+/// forward them (RFC 9110 §7.6.1, RFC 2616 §13.5.1).
 const _hopByHopHeaders = {'connection', 'keep-alive', 'proxy-authenticate',
-    'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade'};
+    'proxy-authorization', 'proxy-connection', 'te', 'trailer',
+    'transfer-encoding', 'upgrade'};
+
+/// Names of the headers not to forward: the hop-by-hop ones, and those that
+/// [connection], the values of the `connection` header, names.
+Set<String> _hopByHop(Iterable<String>? connection) {
+  if (connection == null) return _hopByHopHeaders;
+
+  final names = {..._hopByHopHeaders};
+  for (final value in connection)
+    for (final name in value.split(','))
+      names.add(name.trim().toLowerCase());
+  return names;
+}
 
 void _addHeader(Map<String, String> headers, String name, String value) {
   if (headers.containsKey(name)) {

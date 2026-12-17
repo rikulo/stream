@@ -3,4 +3,4 @@
 // Author: tomyeh
 library stream.version;
 
-const String version = "5.2.1";
+const String version = "5.2.2";

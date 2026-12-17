@@ -2,6 +2,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'package:http/http.dart' show ClientException;
 import 'package:test/test.dart';
 import 'package:stream/stream.dart';
 import 'package:stream/proxy.dart';
@@ -13,6 +14,7 @@ void main() {
     late int port;
     late void Function(HttpRequest request) onUpstream;
     late Completer<Object> serverError; //what reaches [StreamServer.onError]
+    late Completer<String> handled; //how proxyRequest ended for /tracked
     final client = HttpClient();
 
     //Proxies [target], or sends a 404 if [check] throws [_Rejected]
@@ -33,11 +35,21 @@ void main() {
       final target = 'http://127.0.0.1:${upstream.port}/file';
 
       serverError = Completer();
+      handled = Completer();
       proxy = StreamServer(homeDir: Directory.systemTemp.path)
         ..onError((connect, error, st) {
           if (!serverError.isCompleted) serverError.complete(error);
         })
         ..map('/plain', (HttpConnect c) => proxyRequest(c, target))
+        ..map('/tracked', (HttpConnect c) async {
+          try {
+            await proxyRequest(c, target);
+            handled.complete('ok');
+          } catch (ex) {
+            handled.complete('threw $ex');
+            rethrow;
+          }
+        })
         ..map('/filtered', (HttpConnect c) => proxyRequest(c, target,
             forwardHeader: (name) => name == 'range'))
         ..map('/retry', (HttpConnect c) => proxyRequest(c, target,
@@ -287,6 +299,168 @@ void main() {
       expect(await serverError.future.timeout(const Duration(seconds: 5)),
           isA<HttpException>());
     });
+
+    const chunk = 64 * 1024, nChunks = 1024; //64 MB
+
+    //64 MB; or, if [dropAt], its first [dropAt] chunks, then the connection drops
+    void serveBig({bool chunked = false, int? dropAt}) {
+      Stream<List<int>> body(int n) async* {
+        for (var i = 0; i < n; ++i)
+          yield List<int>.filled(chunk, 0x61);
+      }
+
+      onUpstream = (request) async {
+        try {
+          if (dropAt == null) {
+            final response = request.response;
+            if (!chunked) response.contentLength = chunk * nChunks;
+            await response.addStream(body(nChunks));
+            await response.close();
+            return;
+          }
+
+          final socket = await request.response.detachSocket(writeHeaders: false);
+          socket.write('HTTP/1.1 200 OK\r\n');
+          if (chunked) {
+            socket.write('Transfer-Encoding: chunked\r\n\r\n');
+            await socket.addStream(body(dropAt).map((data) => [
+                ...'${data.length.toRadixString(16)}\r\n'.codeUnits, ...data, 13, 10]));
+          } else {
+            socket.write('Content-Length: ${chunk * nChunks}\r\n\r\n');
+            await socket.addStream(body(dropAt));
+          }
+          await socket.flush();
+          socket.destroy();
+        } catch (_) { //the proxy went away
+        }
+      };
+    }
+
+    test('idleTimeout: not while the client takes nothing', () async {
+      serveBig();
+
+      final resp = await get('/idle');
+      var received = 0;
+      final sub = resp.listen((data) => received += data.length)..pause(),
+        done = sub.asFuture<void>();
+      await Future<void>.delayed(const Duration(seconds: 3)); //3x idleTimeout
+      sub.resume();
+      await done;
+      expect(received, chunk * nChunks);
+      expect(serverError.isCompleted, isFalse);
+    });
+
+    for (final chunked in const [false, true])
+      test('the upstream drops within the body: an error, never a short response'
+          '${chunked ? ' (chunked)': ''}', () async {
+        serveBig(chunked: chunked, dropAt: 8);
+
+        final resp = await get('/tracked');
+        expect(resp.statusCode, 200);
+        await expectLater(resp.drain<void>(), throwsA(isA<HttpException>()));
+        expect(await handled.future.timeout(const Duration(seconds: 5)), 'ok');
+        expect(await serverError.future.timeout(const Duration(seconds: 5)),
+            isA<ClientException>());
+      });
+
+    test('the upstream drops within the body while the client takes nothing', () async {
+      serveBig(dropAt: nChunks ~/ 2); //more than the buffers hold
+
+      final resp = await get('/tracked');
+      final sub = resp.listen(null)..pause(),
+        done = sub.asFuture<void>();
+      await Future<void>.delayed(const Duration(seconds: 2));
+      sub.resume();
+      await expectLater(done, throwsA(isA<HttpException>()));
+      expect(await handled.future.timeout(const Duration(seconds: 5)), 'ok');
+    });
+
+    test('the client goes away before the upstream responds', () async {
+      var pulled = 0;
+      final respond = Completer<void>();
+      onUpstream = (request) async {
+        await respond.future;
+        final response = request.response..contentLength = chunk * nChunks;
+        try {
+          await response.addStream(() async* {
+            for (var i = 0; i < nChunks; ++i) {
+              ++pulled;
+              yield List<int>.filled(chunk, 0x61);
+            }
+          }());
+          await response.close();
+        } catch (_) { //the proxy went away
+        }
+      };
+
+      final socket = await Socket.connect('127.0.0.1', port);
+      socket.write('GET /tracked HTTP/1.1\r\nHost: x\r\n\r\n');
+      await socket.flush();
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      socket.destroy(); //gone before any response
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      respond.complete();
+
+      expect(await handled.future.timeout(const Duration(seconds: 10)), 'ok');
+      expect(pulled, lessThan(nChunks));
+    });
+  });
+
+  //The upstream answers raw bytes: an [HttpServer] adds `content-length: 0`
+  //to an empty reply, which would hide the framing
+  group('proxyRequest: a reply that has no body', () {
+    late ServerSocket upstream;
+    late StreamServer proxy;
+    late int port;
+    late String reply;
+
+    setUp(() async {
+      upstream = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      upstream.listen((socket) {
+        socket.listen((_) => socket //one request per connection: a new client each
+          ..write(reply)
+          ..close(), onError: (_) {});
+      });
+      final target = 'http://127.0.0.1:${upstream.port}/file';
+      proxy = StreamServer(homeDir: Directory.systemTemp.path)
+        ..map('/plain', (HttpConnect c) => proxyRequest(c, target));
+      port = (await proxy.start(
+          address: InternetAddress.loopbackIPv4, port: 0)).port;
+    });
+
+    tearDown(() async {
+      await proxy.stop();
+      await upstream.close();
+    });
+
+    for (final (status, text) in const [
+        (304, 'HTTP/1.1 304 Not Modified\r\nETag: "a"\r\n\r\n'), //as S3's: no Content-Length
+        (204, 'HTTP/1.1 204 No Content\r\n\r\n')])
+      test('$status: no chunked framing, nothing after the headers', () async {
+        reply = text;
+
+        //two requests on one connection: a stray byte would start the second reply
+        final socket = await Socket.connect('127.0.0.1', port);
+        final received = StringBuffer();
+        final sub = socket.listen((data) => received.write(latin1.decode(data)));
+        for (var i = 1; i <= 2; ++i) {
+          socket.write('GET /plain HTTP/1.1\r\nHost: x\r\n\r\n');
+          await socket.flush();
+          for (var j = 0; j < 50 && '\r\n\r\n'.allMatches('$received').length < i; ++j)
+            await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 300)); //any stray byte
+        await sub.cancel();
+        socket.destroy();
+
+        final replies = '$received'.split('\r\n\r\n');
+        expect(replies, hasLength(3), reason: '$received');
+        expect(replies.last, '');
+        for (final head in replies.take(2)) {
+          expect(head, startsWith('HTTP/1.1 $status '));
+          expect(head.toLowerCase(), isNot(contains('transfer-encoding')));
+        }
+      });
   });
 
   group('copyToSink', () {

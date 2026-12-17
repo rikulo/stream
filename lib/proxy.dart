@@ -47,7 +47,9 @@ final _logger = Logger('stream.proxy');
 /// headers, so the caller can inspect what the upstream returned and adjust it
 /// -- e.g., apply a default header only when the upstream didn't provide one.
 /// * The upstream's body is read no faster than the client takes it, so a
-/// large response to a slow client isn't held in memory.
+/// large response to a slow client isn't held in memory. Thus, [proxyRequest]
+/// completes only once the client has the body, or has gone away (then the
+/// rest isn't read).
 /// * [idleTimeout] if specified, the longest the upstream may stay silent:
 /// before it responds, and between two chunks of its body.
 /// Before it responds, a [TimeoutException] is thrown (or passed to
@@ -58,6 +60,10 @@ final _logger = Logger('stream.proxy');
 /// normally, while an [HttpException] reaches [StreamServer.onError]
 /// (if the upstream drops the connection instead, package:http's
 /// `ClientException` does).
+/// It doesn't count while the client takes nothing: a slow client is
+/// never cut off. So a client that stays connected but stops reading holds
+/// the upstream connection, and [proxyRequest], until its connection dies;
+/// bound it with a front proxy's send timeout (e.g., nginx's `send_timeout`).
 /// * [log] If specified, it'll be called if there is an ignorable error,
 /// e.g., header's value containing invalid characters
 Future proxyRequest(HttpConnect connect, Object url, {String? proxyName,
@@ -205,22 +211,32 @@ Future proxyRequest(HttpConnect connect, Object url, {String? proxyName,
     onResponseHeaders?.call(code, serverResponse.headers);
 
     final body = clientResponse.stream;
-    (Object, StackTrace)? failure;
-    //[addStream]: read the upstream no faster than the client takes it,
-    //and stop reading it if the client goes away
-    await serverResponse.addStream(_untilError(
-        idleTimeout == null ? body: body.timeout(idleTimeout,
-          onTimeout: (sink) => sink.addError(HttpException(
-              'No data from the upstream for $idleTimeout', uri: uri))),
-        (ex, st) => failure ??= (ex, st)));
-    if (failure case (final ex, final st))
-      serverResponse.addError(ex, st);
-        //aborts the client's connection; [StreamServer.onError] gets it when closed
+    if (_noContent(code)) {
+      //not [addStream]: it'd send the headers chunked, and then the last chunk,
+      //which a 304 or 204 must not have (RFC 9112 §6.1, §6.3)
+      unawaited(body.drain<void>().catchError((_) {}));
+    } else {
+      (Object, StackTrace)? failure;
+      //[addStream]: read the upstream no faster than the client takes it,
+      //and stop reading it if the client goes away
+      await serverResponse.addStream(_untilError(
+          idleTimeout == null ? body: body.timeout(idleTimeout,
+            onTimeout: (sink) => sink.addError(HttpException(
+                'No data from the upstream for $idleTimeout', uri: uri))),
+          (ex, st) => failure ??= (ex, st)));
+      if (failure case (final ex, final st))
+        serverResponse.addError(ex, st);
+          //aborts the client's connection; [StreamServer.onError] gets it when closed
+    }
     InvokeUtil.invokeSafely(serverResponse.close);
   } finally {
     client.close();
   }
 }
+
+/// Whether a response of [statusCode] never has a body (RFC 9110 §6.4.1).
+bool _noContent(int statusCode)
+=> statusCode < 200 || statusCode == 204 || statusCode == 304;
 
 /// Returns [source] up to its first error, which goes to [onError] instead:
 /// the returned stream ends there.

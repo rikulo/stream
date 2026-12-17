@@ -1,5 +1,9 @@
 # CHANGES
 
+### 5.2.1 (not released yet)
+
+- Bug fix: `proxyRequest` kept a large response to a slow client in memory; it now reads the upstream no faster than the client takes it.
+
 ### 5.2.0
 
 - `proxyRequest` gains optional arguments:

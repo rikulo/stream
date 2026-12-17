@@ -46,6 +46,8 @@ final _logger = Logger('stream.proxy');
 /// body is sent. The given [HttpHeaders] is the (still mutable) response
 /// headers, so the caller can inspect what the upstream returned and adjust it
 /// -- e.g., apply a default header only when the upstream didn't provide one.
+/// * The upstream's body is read no faster than the client takes it, so a
+/// large response to a slow client isn't held in memory.
 /// * [idleTimeout] if specified, the longest the upstream may stay silent:
 /// before it responds, and between two chunks of its body.
 /// Before it responds, a [TimeoutException] is thrown (or passed to
@@ -203,14 +205,42 @@ Future proxyRequest(HttpConnect connect, Object url, {String? proxyName,
     onResponseHeaders?.call(code, serverResponse.headers);
 
     final body = clientResponse.stream;
-    await copyToSink(idleTimeout == null ? body: body.timeout(idleTimeout,
+    (Object, StackTrace)? failure;
+    //[addStream]: read the upstream no faster than the client takes it,
+    //and stop reading it if the client goes away
+    await serverResponse.addStream(_untilError(
+        idleTimeout == null ? body: body.timeout(idleTimeout,
           onTimeout: (sink) => sink.addError(HttpException(
               'No data from the upstream for $idleTimeout', uri: uri))),
-        serverResponse, closeSink: true);
-      //an error event: [copyToSink] aborts [serverResponse] and cancels [body]
+        (ex, st) => failure ??= (ex, st)));
+    if (failure case (final ex, final st))
+      serverResponse.addError(ex, st);
+        //aborts the client's connection; [StreamServer.onError] gets it when closed
+    InvokeUtil.invokeSafely(serverResponse.close);
   } finally {
     client.close();
   }
+}
+
+/// Returns [source] up to its first error, which goes to [onError] instead:
+/// the returned stream ends there.
+Stream<T> _untilError<T>(Stream<T> source,
+    void onError(Object error, StackTrace stackTrace)) {
+  late final StreamSubscription<T> sub;
+  final controller = StreamController<T>(sync: true);
+  controller
+    ..onListen = () {
+      sub = source.listen(controller.add,
+          onError: (Object error, StackTrace stackTrace) {
+            onError(error, stackTrace);
+            controller.close();
+          },
+          onDone: controller.close, cancelOnError: true);
+    }
+    ..onPause = (() => sub.pause())
+    ..onResume = (() => sub.resume())
+    ..onCancel = (() => sub.cancel());
+  return controller.stream;
 }
 
 /// Headers meaningful only for a single connection, so a proxy must not

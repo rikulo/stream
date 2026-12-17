@@ -218,6 +218,55 @@ void main() {
       });
     }
 
+    test('reads the upstream no faster than the client takes it', () async {
+      const chunk = 64 * 1024, nChunks = 1024; //64 MB
+      var pulled = 0;
+      onUpstream = (request) {
+        final response = request.response..contentLength = chunk * nChunks;
+        response.addStream(() async* {
+          for (var i = 0; i < nChunks; ++i) {
+            pulled += chunk;
+            yield List<int>.filled(chunk, 0x61);
+          }
+        }()).then((_) => response.close());
+      };
+
+      final resp = await get('/plain');
+      expect(resp.statusCode, 200);
+      var received = 0;
+      final sub = resp.listen((data) => received += data.length)..pause(),
+        done = sub.asFuture<void>();
+      await Future<void>.delayed(const Duration(seconds: 2)); //the client takes nothing
+      expect(pulled, lessThan(chunk * nChunks ~/ 2), reason: 'pulled $pulled');
+
+      sub.resume();
+      await done;
+      expect(received, chunk * nChunks);
+    });
+
+    test('stops reading the upstream once the client goes away', () async {
+      const chunk = 64 * 1024, nChunks = 1024; //64 MB
+      var pulled = 0;
+      final upstreamDone = Completer<void>();
+      onUpstream = (request) {
+        final response = request.response..contentLength = chunk * nChunks;
+        response.addStream(() async* {
+          for (var i = 0; i < nChunks; ++i) {
+            pulled += chunk;
+            yield List<int>.filled(chunk, 0x61);
+          }
+        }()).catchError((_) => response).whenComplete(upstreamDone.complete);
+      };
+
+      final resp = await get('/plain');
+      expect(resp.statusCode, 200);
+      final sub = resp.listen(null)..pause();
+      await Future<void>.delayed(const Duration(seconds: 1));
+      await sub.cancel(); //the client goes away
+      await upstreamDone.future.timeout(const Duration(seconds: 5));
+      expect(pulled, lessThan(chunk * nChunks), reason: 'pulled $pulled');
+    });
+
     test('idleTimeout: the upstream never responds', () async {
       onUpstream = (_) {}; //never respond
 

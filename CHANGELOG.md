@@ -1,6 +1,6 @@
 # CHANGES
 
-### 5.2.2 (not released yet)
+### 5.2.2
 
 - Bug fix: since 5.2.1, `proxyRequest` sent a 304 or 204 without `Content-Length` as chunked, with a stray last chunk that broke a kept-alive connection.
 - Since 5.2.1, `proxyRequest` completes only once the client has the body, or has gone away; it then stops reading the upstream.
